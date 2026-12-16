@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AI Quota Tray
+Comment=View remaining quotas and reset times for Codex and Antigravity
+Exec=/usr/bin/python3 -E -s @LAUNCHER@
+TryExec=/usr/bin/python3
+Icon=speedometer-symbolic
+Terminal=false
+Categories=Utility;
+Keywords=Codex;Antigravity;Quota;Usage;Tray;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

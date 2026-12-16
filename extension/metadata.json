@@ -1,0 +1,9 @@
+{
+  "uuid": "ai-quota-hover@jarvis.local",
+  "name": "AI Quota Tray",
+  "description": "Show Codex and AGY quotas at the left edge of the panel's status icons. Hover to pause, scroll to switch services, and move the pointer away to resume rotation.",
+  "shell-version": [
+    "46"
+  ],
+  "version": 2
+}

@@ -7,4 +7,7 @@ install/
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
