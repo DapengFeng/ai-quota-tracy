@@ -35,18 +35,22 @@ def panel_values(rows: list[Limit], now: float) -> tuple[str, ...]:
     return summary(quick, now), summary(weekly, now)
 
 
+def active_limits(snapshot: Snapshot, now: float) -> list[Limit]:
+    rows, timestamp = snapshot
+    return sorted(
+        cache.available(rows, timestamp, now),
+        key=lambda row: WINDOW_ORDER.get(row.window, 2),
+    )
+
+
 def build_view(
     status: dict[str, Snapshot], now: float
 ) -> tuple[list[Column], list[Group]]:
     columns, groups = [], []
     for service in SERVICES:
-        rows, timestamp = status[service.name]
-        current = cache.available(rows, timestamp, now)
+        current = active_limits(status[service.name], now)
         columns.append((service.label, panel_values(current, now)))
-        ordered = sorted(
-            current, key=lambda row: WINDOW_ORDER.get(row.window, 2)
-        )
         groups.append(
-            (service, tuple(row.describe() for row in ordered) or ("—",))
+            (service, tuple(row.describe() for row in current) or ("—",))
         )
     return columns, groups

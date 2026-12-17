@@ -1,10 +1,13 @@
 """Offline checks for Cairo rendering and the AppIndicator PNG cache."""
 
+import sys
 import unittest
 
-from ai_quota_tray.rendering import PanelIcons, draw_page, slide
+if sys.platform != "win32":
+    from ai_quota_tray.rendering import PanelIcons, draw_page, slide
 
 
+@unittest.skipIf(sys.platform == "win32", "GTK rendering is specific to GNOME")
 class RenderingTests(unittest.TestCase):
     def test_panel_drawing(self) -> None:
         cases = [

@@ -4,16 +4,13 @@ Only workers call the two quota clients.
 """
 
 import signal
-import threading
 import time
 
 import gi
 
-from . import cache, providers
 from .indicator import Indicator
 from .menu import QuotaMenu
-from .models import Limit
-from .presentation import SERVICES, Snapshot, build_view
+from .monitor import QuotaMonitor
 
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
@@ -21,17 +18,12 @@ from gi.repository import Gio, GLib, Gtk  # noqa: E402
 APP_ID = "io.local.AiQuotaTray"
 OBJECT_PATH = "/io/local/AiQuotaTray"
 ITEM_PATH = "/org/ayatana/NotificationItem/ai_quota_tray"
-REFRESH_SECONDS = 60
-MIN_REFRESH_SECONDS = 10
 
 
 class QuotaApp(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
         self.indicator = None
-        self.status: dict[str, Snapshot] = {}
-        self.pending: set[str] = set()
-        self.started = self.wall_start = 0.0
         self._sources = []
         for name, handler in (
             ("hover", self._hover),
@@ -44,8 +36,8 @@ class QuotaApp(Gtk.Application):
     def do_activate(self):
         if self.indicator is None:
             self.hold()
-            self.status = {s.name: cache.read(s.name) for s in SERVICES}
-            columns, groups = build_view(self.status, time.time())
+            self.monitor = QuotaMonitor()
+            columns, groups = self.monitor.view()
             self.menu = QuotaMenu(self._stop)
             self.menu.update(groups)
             self.indicator = Indicator(
@@ -54,14 +46,14 @@ class QuotaApp(Gtk.Application):
             self._filter_id = self.get_dbus_connection().add_filter(
                 self._event, None
             )
-            self._sources.append(GLib.timeout_add_seconds(2, self._tick))
+            self._sources.append(GLib.timeout_add_seconds(1, self._tick))
             for sig in (signal.SIGTERM, signal.SIGINT):
                 self._sources.append(
                     GLib.unix_signal_add(
                         GLib.PRIORITY_DEFAULT, sig, self._stop
                     )
                 )
-        self._refresh()
+        self.monitor.refresh()
 
     def _stop(self, *_):
         self.quit()
@@ -140,54 +132,13 @@ class QuotaApp(Gtk.Application):
         if self.indicator:
             now = time.monotonic()
             self.indicator.carousel.set_menu(opened, now)
-            if opened and now - self.started >= MIN_REFRESH_SECONDS:
-                self._refresh()
-        return GLib.SOURCE_REMOVE
-
-    def _refresh(self):
-        if self.pending:
-            return
-        self.started = time.monotonic()
-        self.wall_start = time.time()
-        self.pending = set(self.status)
-        for name in self.status:
-            threading.Thread(
-                target=self._query, args=(name,), daemon=True
-            ).start()
-
-    def _query(self, name: str):
-        rows: list[Limit] = []
-        try:
-            rows, _ = providers.fetch(name)
-            if rows:
-                cache.save(name, rows)
-        finally:
-            # Release the in-flight guard even if a worker encounters an unexpected error.
-            GLib.idle_add(self._updated, name, rows)
-
-    def _updated(self, name: str, rows: list[Limit]):
-        self.pending.discard(name)
-        if rows and self.indicator:
-            self.status[name] = rows, time.time()
-            self._render()
+            if opened:
+                self.monitor.refresh(throttled=True)
         return GLib.SOURCE_REMOVE
 
     def _tick(self):
-        now = time.time()
-        since = time.monotonic() - self.started
-        expired = any(
-            row.reset and self.wall_start < row.reset <= now
-            for rows, _ in self.status.values()
-            for row in rows
-        )
-        if since >= REFRESH_SECONDS or (
-            expired and since >= MIN_REFRESH_SECONDS
-        ):
-            self._refresh()
-        self._render()
-        return GLib.SOURCE_CONTINUE
-
-    def _render(self):
-        columns, groups = build_view(self.status, time.time())
+        self.monitor.tick()
+        columns, groups = self.monitor.view()
         self.indicator.display(columns)
         self.menu.update(groups)
+        return GLib.SOURCE_CONTINUE

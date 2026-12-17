@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -18,6 +19,7 @@ PERIODS = {
     "daily": "Daily",
     "monthly": "Monthly",
 }
+CODEX_TIMEOUT = 20
 
 
 def _duration(minutes: float | None) -> str:
@@ -87,6 +89,27 @@ def parse_ag(data: dict) -> list[Limit]:
 
 
 def executable(name: str) -> str:
+    if os.name == "nt":
+        # Search explicit PATH entries only. Older shutil.which versions
+        # implicitly search the launch directory first on Windows.
+        dirs = [Path(entry.strip('"')) for entry in os.get_exec_path()]
+        dirs.append(Path.home() / ".local/bin")
+        if appdata := os.environ.get("LOCALAPPDATA"):
+            if name == "codex":
+                dirs.append(Path(appdata) / "Programs/OpenAI/Codex/bin")
+            elif name == "agy":
+                dirs.append(Path(appdata) / "agy/bin")
+        if roaming := os.environ.get("APPDATA"):
+            dirs.append(Path(roaming) / "npm")
+        for directory in dirs:
+            if not directory.is_absolute():
+                continue
+            for suffix in (".exe", ".cmd", ".bat"):
+                candidate = directory / (name + suffix)
+                if os.path.isfile(candidate):
+                    return str(candidate)
+        raise FileNotFoundError(name)
+
     local = Path.home() / ".local/bin" / name
     if os.access(local, os.X_OK):
         return str(local)
@@ -99,9 +122,9 @@ def executable(name: str) -> str:
 
 
 def child_env() -> dict[str, str]:
-    """Use the desktop HTTPS proxy unless the environment overrides it."""
+    """Use the GNOME HTTPS proxy unless the environment overrides it."""
     env = os.environ.copy()
-    if env.get("HTTPS_PROXY") or env.get("https_proxy"):
+    if os.name == "nt" or env.get("HTTPS_PROXY") or env.get("https_proxy"):
         return env
     from gi.repository import Gio
 
@@ -124,22 +147,43 @@ def child_env() -> dict[str, str]:
     return env
 
 
+def _chunks(stream: BinaryIO, deadline: float) -> Iterator[bytes]:
+    fd = stream.fileno()
+    if os.name == "nt":
+        # Windows selectors only support sockets. Peek before reading so
+        # that even a partial line from a stalled CLI respects the deadline.
+        import ctypes
+        import msvcrt
+
+        peek = ctypes.windll.kernel32.PeekNamedPipe
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        available = ctypes.c_ulong()
+        while time.monotonic() < deadline:
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                raise ValueError("Closed CLI pipe")
+            if available.value:
+                yield os.read(fd, min(65536, available.value))
+            else:
+                time.sleep(0.02)
+    else:
+        with selectors.DefaultSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if not selector.select(max(0, deadline - time.monotonic())):
+                    break
+                yield os.read(fd, 65536)
+    raise TimeoutError()
+
+
 def _messages(stream: BinaryIO) -> Iterator[dict]:
     """Read complete response lines under a single deadline."""
-    deadline = time.monotonic() + 20
     pending = b""
-    with selectors.DefaultSelector() as selector:
-        selector.register(stream, selectors.EVENT_READ)
-        while time.monotonic() < deadline:
-            if not selector.select(max(0, deadline - time.monotonic())):
-                break
-            chunk = os.read(stream.fileno(), 65536)
-            if not chunk or len(pending) + len(chunk) > 2_000_000:
-                raise ValueError("Invalid CLI response")
-            *lines, pending = (pending + chunk).split(b"\n")
-            for line in lines:
-                yield json.loads(line)
-    raise TimeoutError()
+    for chunk in _chunks(stream, time.monotonic() + CODEX_TIMEOUT):
+        if not chunk or len(pending) + len(chunk) > 2_000_000:
+            raise ValueError("Invalid CLI response")
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            yield json.loads(line)
 
 
 def _codex_query(stdin: BinaryIO, stdout: BinaryIO) -> list[Limit]:
@@ -164,42 +208,75 @@ def _codex_query(stdin: BinaryIO, stdout: BinaryIO) -> list[Limit]:
     return parse_codex(result(2))
 
 
-def codex() -> list[Limit]:
+def _terminate(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        # An npm .cmd shim may have started both node and the real CLI.
+        # Terminating just cmd.exe would leave them holding the pipes open.
+        try:
+            root = Path(os.environ["SystemRoot"])
+            subprocess.run(
+                [
+                    str(root / "System32/taskkill.exe"),
+                    "/PID",
+                    str(process.pid),
+                    "/T",
+                    "/F",
+                ],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except (KeyError, OSError, subprocess.TimeoutExpired):
+            pass
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+@contextmanager
+def _cli(name: str, *args: str, interactive: bool = False):
     with subprocess.Popen(
-        [executable("codex"), "app-server", "--listen", "stdio://"],
-        stdin=subprocess.PIPE,
+        [executable(name), *args],
+        stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        cwd="/",
+        cwd=Path.home().anchor if os.name == "nt" else "/",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         env=child_env(),
         bufsize=0,
     ) as process:
         try:
-            return _codex_query(process.stdin, process.stdout)
+            yield process
         finally:
-            process.stdin.close()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.terminate()
+            if process.stdin:
+                process.stdin.close()
                 try:
-                    process.wait(timeout=1)
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    pass
+            if process.poll() is None:
+                _terminate(process)
+
+
+def codex() -> list[Limit]:
+    with _cli(
+        "codex", "app-server", "--listen", "stdio://", interactive=True
+    ) as process:
+        return _codex_query(process.stdin, process.stdout)
 
 
 def antigravity() -> list[Limit]:
-    response = subprocess.run(
-        [executable("agy"), "usage", "--json"],
-        cwd="/",
-        env=child_env(),
-        timeout=25,
-        check=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    return parse_ag(json.loads(response.stdout))
+    with _cli("agy", "usage", "--json") as process:
+        stdout, _ = process.communicate(timeout=25)
+        if process.returncode:
+            raise ValueError("Account query failed")
+        return parse_ag(json.loads(stdout))
 
 
 def fetch(provider: str) -> tuple[list[Limit], str]:

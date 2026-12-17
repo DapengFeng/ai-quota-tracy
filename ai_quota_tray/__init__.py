@@ -1,1 +1,1 @@
-"""GNOME quota indicator for Codex and Antigravity."""
+"""Desktop quota indicator for Codex and Antigravity."""

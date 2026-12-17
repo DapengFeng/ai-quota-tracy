@@ -2,7 +2,11 @@ import io
 import json
 import os
 import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from ai_quota_tray import providers
@@ -107,16 +111,37 @@ class OfflineTests(unittest.TestCase):
 
     @patch.object(providers, "child_env", return_value={})
     @patch.object(providers, "executable", return_value="agy")
-    @patch.object(subprocess, "run")
-    def test_ag_cli(self, run, _executable, _env):
-        run.return_value.stdout = json.dumps(
+    @patch.object(subprocess, "Popen")
+    def test_ag_cli(self, popen, _executable, _env):
+        process = popen.return_value.__enter__.return_value
+        process.returncode = 0
+        output = json.dumps(
             ag_response([{"window": "5h", "remaining_fraction": 0.5}])
         )
+        process.communicate.return_value = (output.encode(), None)
         self.assertEqual(
             providers.fetch("Antigravity"),
             ([Limit("Gemini", FIVE_HOURS, 50, None)], ""),
         )
-        self.assertEqual(run.call_args.args[0], ["agy", "usage", "--json"])
+        self.assertEqual(popen.call_args.args[0], ["agy", "usage", "--json"])
+        process.communicate.assert_called_once_with(timeout=25)
+        if os.name == "nt":
+            self.assertEqual(
+                popen.call_args.kwargs["creationflags"],
+                subprocess.CREATE_NO_WINDOW,
+            )
+
+    @patch.object(providers, "CODEX_TIMEOUT", 0.1)
+    def test_pipe_partial_line_times_out(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(
+            write_fd, "wb", buffering=0
+        ) as writer:
+            writer.write(b'{"id":1}\r\n{"id":')
+            messages = providers._messages(reader)
+            self.assertEqual(next(messages), {"id": 1})
+            with self.assertRaises(TimeoutError):
+                next(messages)
 
     @patch.object(providers, "codex")
     def test_expired_and_private_errors(self, codex):
@@ -143,6 +168,67 @@ class OfflineTests(unittest.TestCase):
         os.environ, {"https_proxy": "http://localhost:8080"}, clear=True
     )
     def test_proxy_override(self):
-        self.assertEqual(
-            providers.child_env()["https_proxy"], "http://localhost:8080"
-        )
+        # Windows normalizes environment keys to upper case.
+        key = "HTTPS_PROXY" if os.name == "nt" else "https_proxy"
+        self.assertEqual(providers.child_env()[key], "http://localhost:8080")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows CLI discovery and pipes")
+class WindowsTests(unittest.TestCase):
+    def test_install_paths_and_npm_shim(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ,
+            {
+                "PATH": "",
+                "LOCALAPPDATA": tmp,
+                "APPDATA": tmp,
+                "USERPROFILE": tmp,
+            },
+        ):
+            root = Path(tmp)
+            for name, relative in (
+                ("codex", "Programs/OpenAI/Codex/bin/codex.exe"),
+                ("agy", "agy/bin/agy.exe"),
+            ):
+                cli = root / relative
+                cli.parent.mkdir(parents=True)
+                cli.touch()
+                self.assertEqual(providers.executable(name), str(cli))
+            shim = root / "npm/codex.cmd"
+            shim.parent.mkdir()
+            shim.touch()
+            os.environ["PATH"] = str(shim.parent)
+            self.assertEqual(providers.executable("codex"), str(shim))
+
+    def test_codex_cmd_and_stdio(self):
+        # Launch a local shim and fake server, with no accounts or network.
+        with tempfile.TemporaryDirectory(prefix="quota test ") as tmp:
+            env = {"PATH": tmp, "TEST_PYTHON": sys.executable}
+            root = Path(tmp)
+            (root / "codex.cmd").write_text(
+                '@"%TEST_PYTHON%" -E -s -B "%~dp0fake.py" %*\n',
+                encoding="ascii",
+            )
+            (root / "fake.py").write_text(
+                textwrap.dedent("""
+                    import json, sys
+                    args = ['app-server', '--listen', 'stdio://']
+                    assert sys.argv[1:] == args
+                    assert json.loads(input())['method'] == 'initialize'
+                    print('{"id":1,"result":{}}', flush=True)
+                    assert json.loads(input())['method'] == 'initialized'
+                    method = json.loads(input())['method']
+                    assert method == 'account/rateLimits/read'
+                    limits = {'primary': {'usedPercent': 12}}
+                    reply = {'id': 2, 'result': {'rateLimits': limits}}
+                    print(json.dumps(reply), flush=True)
+                    """),
+                encoding="ascii",
+            )
+            with patch.dict(os.environ, env):
+                self.assertEqual(
+                    providers.executable("codex"), str(root / "codex.cmd")
+                )
+                self.assertEqual(
+                    providers.codex(), [Limit("", "Current quota", 88, None)]
+                )
