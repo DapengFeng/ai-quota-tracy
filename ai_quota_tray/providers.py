@@ -208,6 +208,20 @@ def _codex_query(stdin: BinaryIO, stdout: BinaryIO) -> list[Limit]:
     return parse_codex(result(2))
 
 
+def _background_options() -> dict:
+    if os.name != "nt":
+        return {}
+    # Suppress the console and request a hidden first window from launchers
+    # that create their own. Each concurrent query gets its own STARTUPINFO.
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": subprocess.STARTUPINFO(
+            dwFlags=subprocess.STARTF_USESHOWWINDOW,
+            wShowWindow=subprocess.SW_HIDE,
+        ),
+    }
+
+
 def _terminate(process: subprocess.Popen) -> None:
     if os.name == "nt":
         # An npm .cmd shim may have started both node and the real CLI.
@@ -222,12 +236,12 @@ def _terminate(process: subprocess.Popen) -> None:
                     "/T",
                     "/F",
                 ],
-                creationflags=subprocess.CREATE_NO_WINDOW,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=3,
                 check=False,
+                **_background_options(),
             )
         except (KeyError, OSError, subprocess.TimeoutExpired):
             pass
@@ -241,15 +255,21 @@ def _terminate(process: subprocess.Popen) -> None:
 
 @contextmanager
 def _cli(name: str, *args: str, interactive: bool = False):
+    program = executable(name)
+    env = child_env()
+    if os.name == "nt" and name == "agy" and args[:1] == ("usage",):
+        # The periodic self-updater can open a separate Windows Terminal.
+        # Limit the opt-out to this background quota query.
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     with subprocess.Popen(
-        [executable(name), *args],
+        [program, *args],
         stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         cwd=Path.home().anchor if os.name == "nt" else "/",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        env=child_env(),
+        env=env,
         bufsize=0,
+        **_background_options(),
     ) as process:
         try:
             yield process

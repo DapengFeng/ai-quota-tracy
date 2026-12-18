@@ -7,7 +7,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ai_quota_tray import providers
 from ai_quota_tray.models import FIVE_HOURS, WEEKLY, Limit
@@ -125,11 +125,14 @@ class OfflineTests(unittest.TestCase):
         )
         self.assertEqual(popen.call_args.args[0], ["agy", "usage", "--json"])
         process.communicate.assert_called_once_with(timeout=25)
-        if os.name == "nt":
-            self.assertEqual(
-                popen.call_args.kwargs["creationflags"],
-                subprocess.CREATE_NO_WINDOW,
-            )
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(
+            env.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+            "true" if os.name == "nt" else None,
+        )
+        if os.name != "nt":
+            self.assertNotIn("startupinfo", popen.call_args.kwargs)
+            self.assertNotIn("creationflags", popen.call_args.kwargs)
 
     @patch.object(providers, "CODEX_TIMEOUT", 0.1)
     def test_pipe_partial_line_times_out(self):
@@ -175,6 +178,39 @@ class OfflineTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows CLI discovery and pipes")
 class WindowsTests(unittest.TestCase):
+    @patch.dict(os.environ, {"AGY_CLI_DISABLE_AUTO_UPDATE": "false"})
+    @patch.object(subprocess, "Popen")
+    @patch.object(providers, "executable", return_value="fake.exe")
+    def test_only_ag_usage_skips_self_update(self, _executable, popen):
+        flag = "AGY_CLI_DISABLE_AUTO_UPDATE"
+        for name, action, expected in (
+            ("agy", "usage", "true"),
+            ("codex", "app-server", "false"),
+            ("agy", "update", "false"),
+        ):
+            with providers._cli(name, action):
+                self.assertEqual(popen.call_args.kwargs["env"][flag], expected)
+                self.assertEqual(os.environ[flag], "false")
+
+    def assert_hidden(self, options):
+        self.assertEqual(options["creationflags"], subprocess.CREATE_NO_WINDOW)
+        startup = options["startupinfo"]
+        self.assertTrue(startup.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+        self.assertEqual(startup.wShowWindow, subprocess.SW_HIDE)
+
+    @patch.object(subprocess, "run")
+    @patch.object(subprocess, "Popen")
+    @patch.object(providers, "executable", return_value="fake.exe")
+    def test_queries_and_timeout_cleanup_are_hidden(
+        self, _executable, popen, run
+    ):
+        for name in ("codex", "agy"):
+            with providers._cli(name, interactive=name == "codex"):
+                self.assert_hidden(popen.call_args.kwargs)
+
+        providers._terminate(Mock(pid=123, poll=Mock(return_value=0)))
+        self.assert_hidden(run.call_args.kwargs)
+
     def test_install_paths_and_npm_shim(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             os.environ,
@@ -211,7 +247,12 @@ class WindowsTests(unittest.TestCase):
             )
             (root / "fake.py").write_text(
                 textwrap.dedent("""
-                    import json, sys
+                    import ctypes, json, sys
+                    # This process is a child of the cmd.exe launcher.
+                    get_console = ctypes.windll.kernel32.GetConsoleWindow
+                    get_console.restype = ctypes.c_void_p
+                    hwnd = ctypes.c_void_p(get_console())
+                    assert not ctypes.windll.user32.IsWindowVisible(hwnd)
                     args = ['app-server', '--listen', 'stdio://']
                     assert sys.argv[1:] == args
                     assert json.loads(input())['method'] == 'initialize'
